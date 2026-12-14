@@ -1,6 +1,9 @@
 import csv
 import os
-import sqlite3
+import re
+import psycopg
+from psycopg import sql
+from dotenv import load_dotenv
 import uuid
 from datetime import datetime
 from io import StringIO
@@ -13,7 +16,8 @@ from werkzeug.utils import secure_filename
 # Database stays in the project root; this file is inside "web application".
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
-DB_PATH = os.path.join(PROJECT_DIR, "skillmatrix.db")
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "profile_pics")
 ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 
@@ -25,16 +29,79 @@ app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 
+class HybridRow(dict):
+    """Dictionary-like database row that also supports SQLite-style numeric indexes."""
+    def __init__(self, columns, values):
+        super().__init__(zip(columns, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def hybrid_row_factory(cursor):
+    # DDL statements (CREATE TABLE, ALTER TABLE, etc.) have no result columns.
+    # Return a harmless row maker for those statements; SELECT rows use HybridRow.
+    if cursor.description is None:
+        return tuple
+    columns = [column.name for column in cursor.description]
+    return lambda values: HybridRow(columns, values)
+
+
+class DatabaseCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, query, params=()):
+        query = translate_sql(query)
+        self._cursor.execute(query, params)
+        return self
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+
+class DatabaseConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def execute(self, query, params=()):
+        return self._connection.execute(translate_sql(query), params)
+
+    def cursor(self):
+        return DatabaseCursor(self._connection.cursor())
+
+    def commit(self):
+        self._connection.commit()
+
+    def close(self):
+        self._connection.close()
+
+
+def translate_sql(query):
+    query = query.replace("?", "%s")
+    query = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+COLLATE\s+NOCASE\b", r"LOWER(\1)", query, flags=re.IGNORECASE)
+    return query
+
+
 def get_connection():
-    """Return a row-based SQLite connection to the existing project database."""
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    """Return a PostgreSQL connection using the private DATABASE_URL setting."""
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is missing. Add it to web application/.env before starting SkillMatrix.")
+    return DatabaseConnection(psycopg.connect(DATABASE_URL, row_factory=hybrid_row_factory))
 
 
 def table_columns(cursor, table_name):
-    return {row[1] for row in cursor.execute(f'PRAGMA table_info("{table_name}")').fetchall()}
+    rows = cursor.execute(
+        "SELECT ordinal_position, column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = %s",
+        (table_name,),
+    ).fetchall()
+    return {row[1] for row in rows}
 
 
 def create_tables():
@@ -97,7 +164,7 @@ def create_tables():
     cursor.execute("UPDATE learning_goals SET title = goal WHERE (title IS NULL OR title = '') AND goal IS NOT NULL")
     cursor.execute("UPDATE learning_goals SET goal = title WHERE (goal IS NULL OR goal = '') AND title IS NOT NULL")
     cursor.execute("UPDATE learning_goals SET status = 'Pending' WHERE status IS NULL OR status = ''")
-    cursor.execute("UPDATE learning_goals SET goal_id = rowid WHERE goal_id IS NULL OR goal_id = 0")
+    cursor.execute("UPDATE learning_goals SET goal_id = id WHERE (goal_id IS NULL OR goal_id = 0) AND id IS NOT NULL")
     cursor.execute("UPDATE learning_goals SET id = goal_id WHERE id IS NULL OR id = 0")
 
     cursor.execute("""
@@ -190,7 +257,7 @@ def add_employee():
                 (emp_id, name, skills, department, designation),
             )
             connection.commit()
-        except sqlite3.IntegrityError:
+        except psycopg.IntegrityError:
             connection.close()
             return render_template("add_employee.html", error="Employee ID already exists. Please use another ID.")
         connection.close()
@@ -255,7 +322,7 @@ def edit_employee(emp_id):
                 (new_emp_id, name, department, designation, skills, emp_id),
             )
             connection.commit()
-        except sqlite3.IntegrityError:
+        except psycopg.IntegrityError:
             connection.close()
             return render_template("edit_employee.html", employee=employee, error="That Employee ID is already in use.")
         connection.close()
